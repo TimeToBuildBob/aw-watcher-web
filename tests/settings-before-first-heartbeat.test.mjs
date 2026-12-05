@@ -41,7 +41,10 @@ function makeBrowser(state) {
                 this._owner.reloads++
             },
             // Firefox-only API; plain Firefox reports name "Firefox".
-            getBrowserInfo: async () => ({ name: 'Firefox', vendor: 'Mozilla' }),
+            getBrowserInfo: async () => ({
+                name: 'Firefox',
+                vendor: 'Mozilla',
+            }),
         },
         storage: {
             local: {
@@ -55,7 +58,10 @@ function makeBrowser(state) {
 }
 
 function load(path, mocks, globals = {}) {
-    const source = readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8')
+    const source = readFileSync(
+        new URL(`../src/${path}`, import.meta.url),
+        'utf8',
+    )
     const exports = {}
     vm.runInNewContext(
         ts.transpileModule(source, {
@@ -115,7 +121,10 @@ function setup(initialState) {
     return { state, browser, storage, helpers, navigator }
 }
 
-async function openAndSaveSettings({ browser, storage, helpers, navigator }, edit) {
+async function openAndSaveSettings(
+    { browser, storage, helpers, navigator },
+    edit,
+) {
     const html = readFileSync(
         new URL('../src/settings/index.html', import.meta.url),
         'utf8',
