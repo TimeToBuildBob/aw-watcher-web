@@ -229,12 +229,17 @@ export const tabUpdatedListener =
 
     const now = new Date()
     const tabSnapshot = snapshotTab(tab)
+    const lookup = Promise.all([
+      getActiveWindowTab().then((activeWindowTab) => activeWindowTab?.id),
+      getTabs().then((tabs) => tabs.length),
+    ])
+    // Awaited inside the queued task; avoid an unhandled rejection until then.
+    lookup.catch(() => undefined)
     await queueHeartbeat(async () => {
-      const activeWindowTab = await getActiveWindowTab()
-      if (activeWindowTab?.id !== tabId) return
+      const [activeWindowTabId, tabCount] = await lookup
+      if (activeWindowTabId !== tabId) return
 
-      const tabs = await getTabs()
       console.debug('Sending heartbeat for tab update', tabSnapshot.url)
-      await heartbeat(client, tabSnapshot, tabs.length, now)
+      await heartbeat(client, tabSnapshot, tabCount, now)
     })
   }
