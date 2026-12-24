@@ -13,6 +13,8 @@ import {
   setStripUrlPath,
   getServerPort,
   setServerPort,
+  getShowDomainTime,
+  setShowDomainTime,
 } from '../storage'
 import { parseServerPort, serverBaseUrl } from '../background/serverUrl'
 import config from '../config'
@@ -98,6 +100,10 @@ async function saveOptions(e: SubmitEvent): Promise<void> {
     } else {
       await browser.storage.local.remove('serverPort')
     }
+    await setShowDomainTime(
+      document.querySelector<HTMLInputElement>('#showDomainTime')?.checked ??
+        false,
+    )
     if (apiKey) {
       await setApiKey(apiKey)
     } else {
@@ -175,6 +181,9 @@ async function restoreOptions(): Promise<void> {
     if (serverPortInput && serverPort !== undefined) {
       serverPortInput.value = String(serverPort)
     }
+    const showDomainTime =
+      document.querySelector<HTMLInputElement>('#showDomainTime')
+    if (showDomainTime) showDomainTime.checked = await getShowDomainTime()
 
     const apiKey = await getApiKey()
     const apiKeyInput = document.querySelector<HTMLInputElement>('#apiKey')
@@ -226,7 +235,15 @@ async function initializeOptions(): Promise<void> {
   }
 }
 
+// Firefox servers may refuse queries from the popup's origin.
+function hideUnsupportedOptions(): void {
+  if (config.targetBrowser !== 'firefox') return
+  const option = document.querySelector<HTMLElement>('#domainTimeOption')
+  if (option) option.hidden = true
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  hideUnsupportedOptions()
   void initializeOptions()
   toggleCustomBrowserInput()
 })
