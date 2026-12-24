@@ -8,7 +8,10 @@ const { test } = require('node:test')
 const ts = require('typescript')
 const root = path.resolve(__dirname, '..')
 
-function harness(rules = { hostnames: [], urlPrefixes: [] }) {
+function harness(
+    rules = { hostnames: [], urlPrefixes: [] },
+    { stripUrlPath = false } = {},
+) {
     let tab = {
         id: 1,
         url: 'https://allowed.example/page',
@@ -40,6 +43,7 @@ function harness(rules = { hostnames: [], urlPrefixes: [] }) {
         },
         getProfileName: async () => '',
         getCaptureExclusions: async () => rules,
+        getStripUrlPath: async () => stripUrlPath,
     }
     const mocks = {
         'webextension-polyfill': {},
@@ -48,6 +52,13 @@ function harness(rules = { hostnames: [], urlPrefixes: [] }) {
             getTab: async () => tab,
             getTabs: async () => [tab],
             getTabGroup: async () => undefined,
+            // Same as helpers.ts, which needs a real browser to load.
+            sanitizeUrl: (url) => {
+                const parsed = new URL(url)
+                return parsed.host === ''
+                    ? parsed.protocol
+                    : `${parsed.protocol}//${parsed.host}/`
+            },
         },
         '../config': {
             heartbeat: { intervalInSeconds: 60, alarmName: 'heartbeat' },
@@ -144,6 +155,25 @@ test('empty defaults preserve previous/current sends', async () => {
     assert.equal(h.sent.length, 3)
     assert.equal(h.sent[1].data.url, 'https://allowed.example/page')
     assert.equal(h.sent[2].data.url, 'https://other.example/')
+})
+
+test('with the URL path stripped, a path prefix still excludes the page', async () => {
+    const h = harness(
+        { hostnames: [], urlPrefixes: ['https://allowed.example/private/'] },
+        { stripUrlPath: true },
+    )
+    await h.tick()
+    h.setTab('https://allowed.example/private/doc', 'Private doc')
+    await h.tick()
+    // The permitted event is closed, the excluded page never sent.
+    assert.deepEqual(
+        h.sent.map((event) => [event.data.url, event.data.title]),
+        [
+            ['https://allowed.example/', 'Allowed'],
+            ['https://allowed.example/', 'Allowed'],
+        ],
+    )
+    assert.equal(h.previous, null)
 })
 
 for (const listener of ['tick', 'activate', 'alarm', 'update']) {

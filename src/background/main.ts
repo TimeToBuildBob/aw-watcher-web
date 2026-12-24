@@ -6,13 +6,17 @@ import {
   tabActivatedListener,
   tabUpdatedListener,
 } from './heartbeat'
-import { getClient, detectHostname, loadApiKey } from './client'
+import {
+  getClient,
+  detectHostname,
+  loadClientSettings,
+  trackHostnameLookup,
+} from './client'
 import { getIsConsentRequired, installAction } from './consent'
 import {
   getConsentStatus,
   getHostname,
   setBaseUrl,
-  setConsentStatus,
   setEnabled,
   setHostname,
   waitForEnabled,
@@ -28,8 +32,9 @@ async function autodetectHostname(client: ReturnType<typeof getClient>) {
   const hostname = await getHostname()
   if (hostname === undefined) {
     const detectedHostname = await detectHostname(client)
-    if (detectedHostname !== undefined) {
-      setHostname(detectedHostname)
+    // A hostname the user saved while the request was in flight wins.
+    if (detectedHostname !== undefined && (await getHostname()) === undefined) {
+      await setHostname(detectedHostname)
     }
   }
 }
@@ -39,11 +44,35 @@ console.info('Starting...')
 
 console.debug('Creating client')
 const client = getClient()
-const clientReady = loadApiKey(client)
+const clientReady = loadClientSettings(client)
+// Detect on every start, not only on install/update: if aw-server was not
+// running at install time, events would otherwise keep going to the
+// hostname-less bucket. getBucketId() waits for this lookup, and a failure
+// must not block heartbeats.
+const hostnameReady = trackHostnameLookup(
+  clientReady
+    .then(() => autodetectHostname(client))
+    .catch((err) => console.error('Hostname detection failed:', err)),
+)
+// Start the consent check at module load, not inside onInstalled: startup and
+// browser events can run before that listener finishes (or even starts).
+const consentReady = (async () => {
+  const isConsentRequired = await getConsentRequired()
+  // An existing consent page may be accepted while managed storage is pending.
+  let { consent } = await getConsentStatus()
+  if (installAction(isConsentRequired, consent) === 'show-consent') {
+    // Never write a consent snapshot back: an already-open page can accept
+    // concurrently. If its enable write races our pause, acceptance wins.
+    await browser.storage.local.set({ consentRequired: true })
+    await setEnabled(false)
+    ;({ consent } = await getConsentStatus())
+    if (consent === true) await setEnabled(true)
+  }
+  return { consent, isConsentRequired }
+})()
 
 browser.runtime.onInstalled.addListener(async ({ reason }) => {
-  const { consent } = await getConsentStatus()
-  const isConsentRequired = await getConsentRequired()
+  const { consent, isConsentRequired } = await consentReady
   if (installAction(isConsentRequired, consent) === 'enable') {
     if (!isConsentRequired) console.info('Consent is not required')
     else if (consent) console.info('Consent required but already accepted')
@@ -56,15 +85,14 @@ browser.runtime.onInstalled.addListener(async ({ reason }) => {
     }
   } else {
     console.info('Consent is required...opening consent tab')
-    await setConsentStatus({ consent, required: true })
+    // consentReady has paused collection; the consent page re-enables it.
     await browser.tabs.create({
       active: true,
       url: browser.runtime.getURL('src/consent/index.html'),
     })
   }
 
-  await clientReady
-  await autodetectHostname(client)
+  await hostnameReady
 })
 
 console.debug('Creating alarms and tab listeners')
@@ -72,20 +100,20 @@ browser.alarms.create(config.heartbeat.alarmName, {
   periodInMinutes: Math.floor(config.heartbeat.intervalInSeconds / 60),
 })
 browser.alarms.onAlarm.addListener(async (alarm) => {
-  await clientReady
+  await Promise.all([clientReady, consentReady])
   return heartbeatAlarmListener(client)(alarm)
 })
 browser.tabs.onActivated.addListener(async (activeInfo) => {
-  await clientReady
+  await Promise.all([clientReady, consentReady])
   return tabActivatedListener(client)(activeInfo)
 })
 browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  await clientReady
+  await Promise.all([clientReady, consentReady])
   return tabUpdatedListener(client)(tabId, changeInfo, tab)
 })
 
 console.debug('Setting base url')
-clientReady
+Promise.all([clientReady, consentReady])
   .then(() => setBaseUrl(client.baseURL))
   .then(() =>
     console.debug('Waiting for enable before sending initial heartbeat'),
@@ -98,6 +126,8 @@ clientReady
 /**
  * Keep the service worker alive using Offscreen API to prevent Chrome's termination.
  */
+let creating: Promise<void> | null = null // A global promise to avoid concurrency issues
+
 async function setupOffscreen() {
   const _chrome = (globalThis as any).chrome
   if (typeof _chrome === 'undefined' || !_chrome.offscreen) return
@@ -105,12 +135,19 @@ async function setupOffscreen() {
   if (await _chrome.offscreen.hasDocument()) return
 
   try {
-    await _chrome.offscreen.createDocument({
-      url: 'src/offscreen.html',
-      reasons: ['BLOBS'],
-      justification: 'Keep service worker alive for heartbeat packets',
-    })
+    if (creating) {
+      await creating
+    } else {
+      creating = _chrome.offscreen.createDocument({
+        url: 'src/offscreen.html',
+        reasons: ['BLOBS'],
+        justification: 'Keep service worker alive for heartbeat packets',
+      })
+      await creating
+      creating = null
+    }
   } catch (e) {
+    creating = null
     console.error('Failed to create offscreen document:', e)
   }
 }
