@@ -20,6 +20,7 @@ import {
 import deepEqual from 'deep-equal'
 import { CaptureExclusions, isCaptureExcluded } from '../capture-exclusions'
 import * as punycode from 'punycode.js'
+import { originalTitle } from './urlInTitle'
 
 function decodeURL(url: string): string {
   try {
@@ -82,7 +83,7 @@ type TabWithGroup = browser.Tabs.Tab & { groupId?: number }
 // Chromium tab group id; -1 or undefined when the tab is not in a group.
 type HeartbeatTab = Pick<
   browser.Tabs.Tab,
-  'url' | 'title' | 'audible' | 'incognito'
+  'id' | 'url' | 'title' | 'audible' | 'incognito'
 > & { groupId?: number }
 
 async function heartbeat(
@@ -154,7 +155,15 @@ async function heartbeat(
   // full Tab object (which includes favIconUrl — a potentially large base64
   // data URI).  Over thousands of heartbeats the retained Tab references
   // cause unbounded memory growth (see #222).
-  const { url, title, audible, incognito, groupId } = tab
+  const { url, audible, incognito, groupId } = tab
+  // With "Show URL in window title" on, the tab title carries the URL that
+  // this extension added; record the page's own title.
+  const title = await originalTitle(tab.id, url, tab.title)
+  if (title === undefined) {
+    // The page changed while its title was read; its next update is sent.
+    console.debug('Ignoring heartbeat because the tab changed while read')
+    return
+  }
   const stripUrlPath = await getStripUrlPath()
   const data: IEvent['data'] = {
     url: decodeURL(stripUrlPath ? sanitizeUrl(url) : url),
@@ -214,6 +223,7 @@ let heartbeatQueue: Promise<void> = Promise.resolve()
 
 function snapshotTab(tab: TabWithGroup): HeartbeatTab {
   return {
+    id: tab.id,
     url: tab.url,
     title: tab.title,
     audible: tab.audible,
