@@ -7,7 +7,8 @@ A cross-browser WebExtension that serves as a web browser watcher for [ActivityW
 
 It enables detailed browser tracking by recording the active tab's title, URL,
 audible state, and incognito state. Without it, ActivityWatch can usually only
-see the browser window title from desktop window watchers.
+see the browser window title from desktop window watchers. A change in the active
+tab's audible state triggers a heartbeat.
 
 On Chromium browsers, grouped tabs also include optional `tab_group` (the group
 name, including an empty name) and `tab_group_color` fields. This uses the
@@ -42,6 +43,10 @@ Download the latest development build from our [GitHub Actions][gh-actions]:
 >
 > - GitHub login is required to download artifacts
 > - These builds are unsigned and require developer mode/settings
+
+### Settings
+
+Open the extension settings with the gear icon (⚙) in the popup. In browsers that do not support the standard options page API (for example Arc and Dia), the settings page opens in a new tab instead.
 
 ### Firefox Enterprise Policy
 
