@@ -1,20 +1,59 @@
 import config from '../config'
 
-import { AWClient, FetchError, IEvent } from 'aw-client'
+import { AWClient, IEvent } from 'aw-client'
 import retry from 'p-retry'
 import { emitNotification, getBrowser, logHttpError } from './helpers'
+import { serverBaseUrl } from './serverUrl'
 import {
+  addSharedBucketSighting,
   getApiKey,
   getHostname,
+  getServerPort,
   getSyncStatus,
   setSyncStatus,
 } from '../storage'
 
+// aw-client's heartbeat() drops the server's answer: the event as it is stored
+// now. Skipping its queue is safe, heartbeat.ts sends one at a time.
+class Client extends AWClient {
+  heartbeat(bucketId: string, pulsetime: number, event: IEvent): Promise<any> {
+    return this['send_heartbeat'](bucketId, pulsetime, event)
+  }
+}
+
 export const getClient = () =>
-  new AWClient('aw-client-web', { testing: config.isDevelopment })
+  new Client('aw-client-web', { testing: config.isDevelopment })
 
 export const loadApiKey = async (client: AWClient) => {
   client.token = await getApiKey()
+}
+
+/** Apply stored settings (API key, server port) before the client is used. */
+export const loadClientSettings = async (client: AWClient) => {
+  const port = await getServerPort()
+  client.baseURL = serverBaseUrl(port, config.isDevelopment)
+  client.apiURL = client.baseURL + '/api'
+  await loadApiKey(client)
+}
+
+// TODO: We might want to get the hostname somehow, maybe like this:
+// https://stackoverflow.com/questions/28223087/how-can-i-allow-firefox-or-chrome-to-read-a-pcs-hostname-or-other-assignable
+export function ensureBucket(
+  client: AWClient,
+  bucketId: string,
+  hostname: string,
+) {
+  return retry(
+    () =>
+      client
+        .ensureBucket(bucketId, 'web.tab.current', hostname)
+        .catch((err) => {
+          console.error('Failed to create bucket, retrying...')
+          logHttpError(err)
+          return Promise.reject(err)
+        }),
+    { retries: 3, minTimeout: 500 },
+  )
 }
 
 export async function detectHostname(client: AWClient) {
@@ -46,55 +85,80 @@ export async function detectHostname(client: AWClient) {
     })
 }
 
+/**
+ * The server only extends the latest event of a bucket. When a second browser
+ * profile writes to the same bucket, every heartbeat starts a new event of
+ * zero length and both profiles lose their time.
+ *
+ * So if a heartbeat that should have extended our last event became a new one,
+ * somebody else has written in between. (Asking for the latest event would be
+ * more direct, but the server doesn't let Firefox extensions read events.)
+ */
+async function checkSharedBucket(
+  stored: IEvent,
+  sentAt: Date,
+  pulsetime: number,
+  previous: Awaited<ReturnType<typeof getSyncStatus>>,
+) {
+  if (stored.timestamp.getTime() < sentAt.getTime() || !previous.date) return
+  // Our last heartbeat never arrived, so there was nothing to extend.
+  if (previous.success === false) return
+  // After a pause or a restart, a new event is what should happen. And a page
+  // that changes its address and then its title within a moment starts an event
+  // that has no length yet, so there is nothing to extend either.
+  const silence = sentAt.getTime() - new Date(previous.date).getTime()
+  if (silence < 1000 || silence > pulsetime * 1000) return
+
+  const { firstWarning } = await addSharedBucketSighting(sentAt)
+  if (firstWarning) {
+    emitNotification(
+      'Browser time is not being recorded',
+      'Two browsers or profiles are recording to the same place, so ActivityWatch counts neither. Click the ActivityWatch icon to see what to do.',
+    )
+  }
+}
+
 export async function sendHeartbeat(
   client: AWClient,
   bucketId: string,
   timestamp: Date,
   data: IEvent['data'],
   pulsetime: number,
+  extendsLastEvent = false,
 ) {
   const hostname = (await getHostname()) ?? 'unknown'
   const syncStatus = await getSyncStatus()
   return retry(
-    async () => {
-      const event = {
+    () =>
+      client.heartbeat(bucketId, pulsetime, {
         data,
         duration: 0,
         timestamp,
-      }
-      try {
-        await client.heartbeat(bucketId, pulsetime, event)
-      } catch (err) {
-        // Only a missing bucket needs creation. Network/authentication failures
-        // must not enter a separate retry loop that blocks every later event.
-        if (!(err instanceof FetchError) || err.response.status !== 404)
-          throw err
-        await client.ensureBucket(bucketId, 'web.tab.current', hostname)
-        await client.heartbeat(bucketId, pulsetime, event)
-      }
-    },
+      }),
     {
       retries: 3,
-      minTimeout: 500,
-      maxTimeout: 2000,
-      shouldRetry: (err) =>
-        !(err instanceof FetchError) ||
-        err.response.status === 404 ||
-        err.response.status === 429 ||
-        err.response.status >= 500,
+      onFailedAttempt: () =>
+        ensureBucket(client, bucketId, hostname)
+          .then(() => {})
+          .catch(() => {}),
     },
   )
-    .then(async () => {
+    .then(async (stored: IEvent | void) => {
+      if (extendsLastEvent && stored) {
+        // The event was delivered: a failure here is not a server outage.
+        await checkSharedBucket(stored, timestamp, pulsetime, syncStatus).catch(
+          (err) => console.error('Failed to check the bucket:', err),
+        )
+      }
       if (syncStatus.success === false) {
         emitNotification(
           'Now connected again',
           'Connection to ActivityWatch server established again',
         )
       }
-      await setSyncStatus(true)
-      return true
+      setSyncStatus(true)
     })
-    .catch(async (err) => {
+    .catch((err) => {
       // `undefined` is a fresh install with nothing stored yet: announce that
       // too. Only an already-announced outage (`false`) stays silent.
       if (syncStatus.success !== false) {
@@ -103,9 +167,8 @@ export async function sendHeartbeat(
           'Please ensure that ActivityWatch is running',
         )
       }
-      await setSyncStatus(false)
-      await logHttpError(err)
-      return false
+      setSyncStatus(false)
+      return logHttpError(err)
     })
 }
 

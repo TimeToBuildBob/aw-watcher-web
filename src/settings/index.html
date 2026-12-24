@@ -71,6 +71,26 @@
       </div>
 
       <div>
+        <label for="serverPort">
+          <strong>Server port:</strong>
+        </label>
+
+        <input
+          type="number"
+          id="serverPort"
+          name="serverPort"
+          min="1"
+          max="65535"
+          placeholder="5600"
+        />
+        <small
+          >Port of your local ActivityWatch server (always on
+          <code>127.0.0.1</code>). Leave blank for the default 5600; set it when
+          each user on a shared machine runs their own server.</small
+        >
+      </div>
+
+      <div>
         <label for="apiKey">
           <strong>API Key:</strong>
         </label>
@@ -86,6 +106,53 @@
           <code>[auth] api_key</code></small
         >
       </div>
+
+      <details class="section">
+        <summary><strong>Event data</strong></summary>
+
+        <div>
+          <label for="stripUrlPath">
+            <strong>Strip URL path:</strong>
+          </label>
+          <input type="checkbox" id="stripUrlPath" name="stripUrlPath" />
+          <small
+            >Store only <code>scheme://host:port/</code> instead of the full
+            URL. Page titles are still stored.</small
+          >
+        </div>
+      </details>
+
+      <fieldset>
+        <legend>Capture exclusions (optional)</legend>
+        <p>
+          Matching tabs are not recorded by this extension. Leave both lists
+          empty to track all tabs.
+        </p>
+        <p>
+          Existing history is not deleted. Desktop window watchers may still
+          record the browser window title. A previously recorded event may
+          retain its normal heartbeat tail (up to 80 seconds).
+        </p>
+        <label for="excludedHostnames"
+          >Hostnames, one per line (a leading <code>*.</code> includes
+          subdomains; a port or <code>https://</code> prefix is ignored):</label
+        >
+        <textarea
+          id="excludedHostnames"
+          rows="3"
+          placeholder="private.example&#10;*.example.org"
+        ></textarea>
+        <p id="exclusionWarning" class="warning" hidden></p>
+        <label for="excludedUrlPrefixes"
+          >URL prefixes, one per line (not patterns; also matches browser URL
+          normalization; path case matters):</label
+        >
+        <textarea
+          id="excludedUrlPrefixes"
+          rows="3"
+          placeholder="chrome://newtab/&#10;https://example.com/private/"
+        ></textarea>
+      </fieldset>
 
       <div class="url-in-title-option">
         <label>

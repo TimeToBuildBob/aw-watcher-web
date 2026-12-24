@@ -7,7 +7,8 @@ A cross-browser WebExtension that serves as a web browser watcher for [ActivityW
 
 It enables detailed browser tracking by recording the active tab's title, URL,
 audible state, and incognito state. Without it, ActivityWatch can usually only
-see the browser window title from desktop window watchers.
+see the browser window title from desktop window watchers. A change in the active
+tab's audible state triggers a heartbeat.
 
 On Chromium browsers, grouped tabs also include optional `tab_group` (the group
 name, including an empty name) and `tab_group_color` fields. This uses the
@@ -43,6 +44,10 @@ Download the latest development build from our [GitHub Actions][gh-actions]:
 > - GitHub login is required to download artifacts
 > - These builds are unsigned and require developer mode/settings
 
+### Settings
+
+Open the extension settings with the gear icon (⚙) in the popup. In browsers that do not support the standard options page API (for example Arc and Dia), the settings page opens in a new tab instead.
+
 ### Firefox Enterprise Policy
 
 > [!NOTE]
@@ -63,6 +68,28 @@ Due to the above issue, a privacy notice must be displayed to comply with the Mo
     }
 }
 ```
+
+## Capture exclusions
+
+In the extension settings, optionally list hostnames (one per line) or
+URL prefixes (not patterns). For example, `private.example` excludes
+that hostname but not its subdomains; `*.private.example` includes them;
+`chrome://newtab/` excludes Chrome's new-tab page. A URL prefix must include its
+scheme (`http`, `https`, `file`, `about`, `chrome`, `edge` or an extension
+scheme). A port (`private.example:443`)
+or a pasted `https://private.example` is accepted and normalized. Lines that do
+not reduce to a bare host are refused on save with a message rather than stored
+as rules that never match. Single-label intranet hosts such as `nas` and
+`my_host` are also accepted. URL prefixes match both the text entered and its
+browser-normalized URL form (scheme/host case, punycode, and percent-encoding).
+Path case is significant: `https://example.com/Private/` does not match
+`https://example.com/private/`. Blank lists preserve normal tracking. These rules
+apply before this extension logs or sends a matching tab's URL and title.
+
+Existing history is not deleted, desktop window watchers may still record the
+browser window title, and a previously recorded permitted event can retain its
+normal heartbeat tail (up to 80 seconds). Returning from an excluded tab starts
+a fresh heartbeat rather than extending the previous event across that gap.
 
 ## URL in Window Title
 
