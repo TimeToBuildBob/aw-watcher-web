@@ -9,10 +9,27 @@ import {
   setApiKey,
   getProfileName,
   setProfileName,
+  getStripUrlPath,
+  setStripUrlPath,
+  getServerPort,
+  setServerPort,
+  getCaptureExclusions,
+  setCaptureExclusions,
+  getUrlInTitle,
+  setUrlInTitle,
+  getUrlInTitleDomainOnly,
+  setUrlInTitleDomainOnly,
   getShowDomainTime,
   setShowDomainTime,
 } from '../storage'
-import { detectBrowser } from '../background/helpers'
+import { parseServerPort, serverBaseUrl } from '../background/serverUrl'
+import config from '../config'
+import { detectBrowser, getBrowser } from '../background/helpers'
+import {
+  parseExclusionLines,
+  parseHostnameRule,
+  parseUrlPrefix,
+} from '../capture-exclusions'
 
 let optionsReady = false
 
@@ -47,9 +64,29 @@ async function saveOptions(e: SubmitEvent): Promise<void> {
   const apiKeyInput = document.querySelector<HTMLInputElement>('#apiKey')
   const apiKey = apiKeyInput?.value?.trim() ?? ''
 
+  const serverPortInput =
+    document.querySelector<HTMLInputElement>('#serverPort')
+  const serverPortText = serverPortInput?.value?.trim() ?? ''
+  const serverPort = parseServerPort(serverPortText)
+  if (serverPortText && serverPort === undefined) {
+    serverPortInput?.setCustomValidity('Enter a port between 1 and 65535')
+    serverPortInput?.reportValidity()
+    return
+  }
+  serverPortInput?.setCustomValidity('')
+
   const profileNameInput =
     document.querySelector<HTMLInputElement>('#profileName')
   const profileName = profileNameInput?.value ?? ''
+
+  const stripUrlPathInput =
+    document.querySelector<HTMLInputElement>('#stripUrlPath')
+  const stripUrlPath = stripUrlPathInput?.checked ?? false
+  const urlInTitle =
+    document.querySelector<HTMLInputElement>('#urlInTitle')?.checked ?? false
+  const urlInTitleDomainOnly =
+    document.querySelector<HTMLInputElement>('#urlInTitleDomainOnly')
+      ?.checked ?? false
 
   const form = e.target as HTMLFormElement
   const button = form.querySelector<HTMLButtonElement>('button')
@@ -58,21 +95,98 @@ async function saveOptions(e: SubmitEvent): Promise<void> {
   button.textContent = 'Saving...'
   button.classList.remove('accept')
 
+  const hostnameLines = parseExclusionLines(
+    document.querySelector<HTMLTextAreaElement>('#excludedHostnames')?.value ??
+      '',
+  )
+  const validHostnames = hostnameLines.filter(
+    (line) => parseHostnameRule(line) !== null,
+  )
+  const invalidHostnames = hostnameLines.filter(
+    (line) => parseHostnameRule(line) === null,
+  )
+  const exclusionWarning =
+    document.querySelector<HTMLParagraphElement>('#exclusionWarning')
+  if (invalidHostnames.length > 0) {
+    // Refuse to save rather than store rules that can never match: the user
+    // would otherwise believe the site is excluded while it keeps being sent.
+    if (exclusionWarning) {
+      exclusionWarning.textContent =
+        `Not saved — these hostname lines are not bare hosts: ` +
+        `${invalidHostnames.join(', ')}. Use a hostname like example.com ` +
+        `(optionally prefixed with *. for subdomains).`
+      exclusionWarning.hidden = false
+    }
+    button.textContent = 'Fix hostnames'
+    button.classList.add('error')
+    return
+  }
+  const prefixLines = parseExclusionLines(
+    document.querySelector<HTMLTextAreaElement>('#excludedUrlPrefixes')
+      ?.value ?? '',
+  )
+  const validPrefixes = prefixLines.filter(
+    (line) => parseUrlPrefix(line) !== null,
+  )
+  const invalidPrefixes = prefixLines.filter(
+    (line) => parseUrlPrefix(line) === null,
+  )
+  if (invalidPrefixes.length > 0) {
+    // Refuse to save prefixes that can never match the absolute tab URL: the
+    // user would otherwise believe the page is excluded while it keeps being
+    // sent.
+    if (exclusionWarning) {
+      exclusionWarning.textContent =
+        `Not saved — these URL-prefix lines are not full URLs: ` +
+        `${invalidPrefixes.join(', ')}. Include the scheme, like ` +
+        `https://example.com/private/ or chrome://newtab/.`
+      exclusionWarning.hidden = false
+    }
+    button.textContent = 'Fix URL prefixes'
+    button.classList.add('error')
+    return
+  }
+  if (exclusionWarning) {
+    exclusionWarning.textContent = ''
+    exclusionWarning.hidden = true
+  }
+
   try {
+    await setCaptureExclusions({
+      hostnames: validHostnames,
+      urlPrefixes: validPrefixes,
+    })
     await setBrowserName(selectedBrowser)
     // Mark the name as explicitly chosen so the background repair in
     // getBrowser() never overrides it.
     await setBrowserNameUserSelected(true)
     await setHostname(hostname)
     await setProfileName(profileName)
+    await setStripUrlPath(stripUrlPath)
+    // Drop the last heartbeat only when the effective destination changes,
+    // not when switching between blank and an explicit default port.
+    if (
+      serverBaseUrl(serverPort, config.isDevelopment) !==
+      serverBaseUrl(await getServerPort(), config.isDevelopment)
+    ) {
+      await browser.storage.local.remove('heartbeatData')
+    }
+    if (serverPort !== undefined) {
+      await setServerPort(serverPort)
+    } else {
+      await browser.storage.local.remove('serverPort')
+    }
     await setShowDomainTime(
-      document.querySelector<HTMLInputElement>('#showDomainTime')!.checked,
+      document.querySelector<HTMLInputElement>('#showDomainTime')?.checked ??
+        false,
     )
     if (apiKey) {
       await setApiKey(apiKey)
     } else {
       await browser.storage.local.remove('apiKey')
     }
+    await setUrlInTitleDomainOnly(urlInTitleDomainOnly)
+    await setUrlInTitle(urlInTitle)
     await reloadExtension()
     button.textContent = 'Save'
     button.classList.add('accept')
@@ -96,7 +210,10 @@ function toggleCustomBrowserInput(): void {
 
 async function restoreOptions(): Promise<void> {
   try {
-    const browserName = await getBrowserName()
+    // Before the first heartbeat nothing is stored yet (on Firefox, until
+    // consent is given). Show the detected browser instead of the dropdown's
+    // first option, which Save would otherwise persist as an explicit choice.
+    const browserName = (await getBrowserName()) || (await getBrowser())
     const browserSelect = document.querySelector<HTMLSelectElement>('#browser')
     const customInput =
       document.querySelector<HTMLInputElement>('#customBrowser')
@@ -130,15 +247,49 @@ async function restoreOptions(): Promise<void> {
       profileNameInput.value = profileName
     }
 
+    const stripUrlPathInput =
+      document.querySelector<HTMLInputElement>('#stripUrlPath')
+    if (stripUrlPathInput) {
+      stripUrlPathInput.checked = await getStripUrlPath()
+    }
+
+    const serverPort = await getServerPort()
+    const serverPortInput =
+      document.querySelector<HTMLInputElement>('#serverPort')
+    if (serverPortInput && serverPort !== undefined) {
+      serverPortInput.value = String(serverPort)
+    }
     const showDomainTime =
       document.querySelector<HTMLInputElement>('#showDomainTime')
     if (showDomainTime) showDomainTime.checked = await getShowDomainTime()
+
+    const exclusions = await getCaptureExclusions()
+    const hosts =
+      document.querySelector<HTMLTextAreaElement>('#excludedHostnames')
+    const prefixes = document.querySelector<HTMLTextAreaElement>(
+      '#excludedUrlPrefixes',
+    )
+    if (hosts) hosts.value = exclusions.hostnames.join('\n')
+    if (prefixes) prefixes.value = exclusions.urlPrefixes.join('\n')
 
     const apiKey = await getApiKey()
     const apiKeyInput = document.querySelector<HTMLInputElement>('#apiKey')
     if (apiKeyInput && apiKey !== undefined) {
       apiKeyInput.value = apiKey
     }
+
+    const urlInTitleInput =
+      document.querySelector<HTMLInputElement>('#urlInTitle')
+    if (urlInTitleInput) {
+      urlInTitleInput.checked = await getUrlInTitle()
+    }
+    const domainOnlyInput = document.querySelector<HTMLInputElement>(
+      '#urlInTitleDomainOnly',
+    )
+    if (domainOnlyInput) {
+      domainOnlyInput.checked = await getUrlInTitleDomainOnly()
+    }
+    toggleDomainOnlyInput()
   } catch (error) {
     console.error('Failed to restore options:', error)
     throw error
@@ -164,7 +315,34 @@ async function initializeOptions(): Promise<void> {
   }
 }
 
+// Domain only applies only while the URL is shown.
+function toggleDomainOnlyInput(): void {
+  const urlInTitleInput =
+    document.querySelector<HTMLInputElement>('#urlInTitle')
+  const domainOnlyInput = document.querySelector<HTMLInputElement>(
+    '#urlInTitleDomainOnly',
+  )
+  if (urlInTitleInput && domainOnlyInput) {
+    domainOnlyInput.disabled = !urlInTitleInput.checked
+  }
+}
+
+function hideUnsupportedOptions(): void {
+  // On macOS the window watcher already reads Safari's URL via Apple Events.
+  if (config.targetBrowser === 'safari') {
+    document
+      .querySelectorAll<HTMLElement>('.url-in-title-option')
+      .forEach((option) => (option.style.display = 'none'))
+  }
+  // Firefox servers may refuse queries from the popup's origin.
+  if (config.targetBrowser === 'firefox') {
+    const option = document.querySelector<HTMLElement>('#domainTimeOption')
+    if (option) option.hidden = true
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  hideUnsupportedOptions()
   void initializeOptions()
   toggleCustomBrowserInput()
 })
@@ -172,6 +350,16 @@ document.addEventListener('DOMContentLoaded', () => {
 document
   .querySelector('#browser')
   ?.addEventListener('change', toggleCustomBrowserInput)
+// A rejected port sets a custom validity error; clear it on edit, or the
+// browser keeps blocking submit before saveOptions can run again.
+document
+  .querySelector<HTMLInputElement>('#serverPort')
+  ?.addEventListener('input', (e) =>
+    (e.target as HTMLInputElement).setCustomValidity(''),
+  )
+document
+  .querySelector('#urlInTitle')
+  ?.addEventListener('change', toggleDomainOnlyInput)
 const form = document.querySelector('form')
 if (form) {
   form.addEventListener('submit', (e: Event) => {

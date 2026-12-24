@@ -1,16 +1,26 @@
 import browser from 'webextension-polyfill'
-import { getActiveWindowTab, getTab, getTabGroup, getTabs } from './helpers'
+import {
+  getActiveWindowTab,
+  getTab,
+  getTabGroup,
+  getTabs,
+  sanitizeUrl,
+} from './helpers'
 import config from '../config'
 import { AWClient, IEvent } from 'aw-client'
 import { getBucketId, sendHeartbeat } from './client'
 import {
+  getCaptureExclusions,
   getEnabled,
   getHeartbeatData,
   getProfileName,
+  getStripUrlPath,
   setHeartbeatData,
 } from '../storage'
 import deepEqual from 'deep-equal'
+import { CaptureExclusions, isCaptureExcluded } from '../capture-exclusions'
 import * as punycode from 'punycode.js'
+import { originalTitle } from './urlInTitle'
 
 function decodeURL(url: string): string {
   try {
@@ -37,6 +47,22 @@ function decodeURL(url: string): string {
   }
 }
 
+// Stored URLs use Unicode hosts for display. Also re-check the browser's
+// ASCII-host representation so newly added punycode prefixes stop replay.
+function isExcludedEvent(
+  data: IEvent['data'] | null | undefined,
+  exclusions: CaptureExclusions,
+): boolean {
+  if (!data || typeof data.url !== 'string') return false
+  if (isCaptureExcluded(data.url, exclusions)) return true
+  try {
+    return isCaptureExcluded(new URL(data.url).href, exclusions)
+  } catch {
+    // Malformed historical URLs have no canonical representation.
+    return false
+  }
+}
+
 function formatHeartbeatLogData(data: IEvent['data']) {
   return Object.entries(data)
     .map(([key, value]) => {
@@ -57,7 +83,7 @@ type TabWithGroup = browser.Tabs.Tab & { groupId?: number }
 // Chromium tab group id; -1 or undefined when the tab is not in a group.
 type HeartbeatTab = Pick<
   browser.Tabs.Tab,
-  'url' | 'title' | 'audible' | 'incognito'
+  'id' | 'url' | 'title' | 'audible' | 'incognito'
 > & { groupId?: number }
 
 async function heartbeat(
@@ -77,8 +103,51 @@ async function heartbeat(
     return
   }
 
-  if (!tab.url || !tab.title) {
-    console.warn('Ignoring heartbeat because tab is missing URL or title')
+  if (!tab.url) {
+    console.warn('Ignoring heartbeat because tab is missing URL')
+    return
+  }
+
+  const exclusions = await getCaptureExclusions()
+  if (isCaptureExcluded(tab.url, exclusions)) {
+    // Close the previous event before the gap. Without this, the last
+    // heartbeat for the permitted page stays at its previous timestamp and
+    // nothing later merges into it, so the permitted time between that
+    // heartbeat and the switch is lost — up to one heartbeat interval on
+    // every switch into an excluded page. Sending previousData here leaks
+    // nothing about the excluded tab.
+    //
+    // The pulsetime argument below is a *merge window*, not a duration: the
+    // server merges the heartbeat into the previous event only when
+    // `timestamp <= last.timestamp + last.duration + pulsetime`, and then sets
+    // `last.duration = timestamp - last.timestamp` (see
+    // `aw_transform.heartbeats.heartbeat_merge` in aw-core). Sending at
+    // `now - 1` therefore ends the permitted event one millisecond before the
+    // switch; the window never extends it into the excluded interval. Passing
+    // 0 here would make the merge fail and insert a duplicate zero-duration
+    // event instead.
+    const previousData = await getHeartbeatData()
+    // Persist the gap before network work: a failed close must not leave the
+    // old page available to replay across later excluded samples. Even a
+    // return to the same URL must start a fresh pulse.
+    await setHeartbeatData(null)
+    if (previousData && !isExcludedEvent(previousData, exclusions)) {
+      console.debug(
+        `Sending closing heartbeat before exclusion: ${formatHeartbeatLogData(previousData)}`,
+      )
+      await sendHeartbeat(
+        client,
+        await getBucketId(),
+        new Date(now.getTime() - 1),
+        previousData,
+        config.heartbeat.intervalInSeconds + 20,
+      )
+    }
+    return
+  }
+
+  if (!tab.title) {
+    console.warn('Ignoring heartbeat because tab is missing title')
     return
   }
 
@@ -86,9 +155,18 @@ async function heartbeat(
   // full Tab object (which includes favIconUrl — a potentially large base64
   // data URI).  Over thousands of heartbeats the retained Tab references
   // cause unbounded memory growth (see #222).
-  const { url, title, audible, incognito, groupId } = tab
+  const { url, audible, incognito, groupId } = tab
+  // With "Show URL in window title" on, the tab title carries the URL that
+  // this extension added; record the page's own title.
+  const title = await originalTitle(tab.id, url, tab.title)
+  if (title === undefined) {
+    // The page changed while its title was read; its next update is sent.
+    console.debug('Ignoring heartbeat because the tab changed while read')
+    return
+  }
+  const stripUrlPath = await getStripUrlPath()
   const data: IEvent['data'] = {
-    url: decodeURL(url),
+    url: decodeURL(stripUrlPath ? sanitizeUrl(url) : url),
     title,
     audible: audible ?? false,
     incognito,
@@ -106,7 +184,12 @@ async function heartbeat(
     data.tab_group_color = group.color
   }
   const previousData = await getHeartbeatData()
-  if (previousData && !deepEqual(previousData, data)) {
+  // Check the stored URL before it is shortened, so path rules still match.
+  const previousExcluded = isExcludedEvent(previousData, exclusions)
+  if (previousData && stripUrlPath) {
+    previousData.url = decodeURL(sanitizeUrl(previousData.url as string))
+  }
+  if (previousData && !previousExcluded && !deepEqual(previousData, data)) {
     console.debug(
       `Sending heartbeat for previous data: ${formatHeartbeatLogData(previousData)}`,
     )
@@ -116,6 +199,7 @@ async function heartbeat(
       new Date(now.getTime() - 1),
       previousData,
       config.heartbeat.intervalInSeconds + 20,
+      true,
     )
   }
   console.debug(`Sending heartbeat: ${formatHeartbeatLogData(data)}`)
@@ -124,7 +208,10 @@ async function heartbeat(
     await getBucketId(),
     now,
     data,
-    config.heartbeat.intervalInSeconds + 20,
+    previousData === null || previousExcluded
+      ? 0
+      : config.heartbeat.intervalInSeconds + 20,
+    deepEqual(previousData, data),
   )
   await setHeartbeatData(data)
 }
@@ -136,6 +223,7 @@ let heartbeatQueue: Promise<void> = Promise.resolve()
 
 function snapshotTab(tab: TabWithGroup): HeartbeatTab {
   return {
+    id: tab.id,
     url: tab.url,
     title: tab.title,
     audible: tab.audible,
@@ -144,10 +232,31 @@ function snapshotTab(tab: TabWithGroup): HeartbeatTab {
   }
 }
 
+// Start the tab and tab-count lookups when the event fires, not when its queued
+// task runs. While the server is slow or down, sendHeartbeat's retries hold the
+// queue, so a task can run long after its event; reading the tab then would
+// attach the tab active at that later moment to the event's timestamp (#284).
+// The tab is snapshotted so a long backlog does not retain full Tab objects.
+function lookupTabAtEventTime(tab: Promise<TabWithGroup | undefined>) {
+  const lookup = Promise.all([
+    tab.then((t) => (t ? snapshotTab(t) : undefined)),
+    getTabs().then((tabs) => tabs.length),
+  ])
+  // Awaited inside the queued task; avoid an unhandled rejection until then.
+  lookup.catch(() => undefined)
+  return lookup
+}
+
 // Call this before starting asynchronous work so queue order matches event
 // order.
 function queueHeartbeat(task: () => Promise<void>) {
-  const queuedHeartbeat = heartbeatQueue.then(task)
+  // Preserve the consent state when this event arrives, even if the queue is
+  // blocked until after tracking resumes. heartbeat() also checks before send.
+  const enabledAtEventTime = getEnabled()
+  enabledAtEventTime.catch(() => undefined)
+  const queuedHeartbeat = heartbeatQueue.then(async () => {
+    if (await enabledAtEventTime) await task()
+  })
 
   // Keep processing later heartbeats if one fails, while still returning the
   // original rejection to the caller.
@@ -160,7 +269,7 @@ export const sendInitialHeartbeat = async (client: AWClient) => {
   await queueHeartbeat(async () => {
     const activeWindowTab = await getActiveWindowTab()
     const tabs = await getTabs()
-    console.debug('Sending initial heartbeat', activeWindowTab?.url)
+    console.debug('Sending initial heartbeat')
     await heartbeat(client, activeWindowTab, tabs.length, now)
   })
 }
@@ -170,12 +279,12 @@ export const heartbeatAlarmListener =
     if (alarm.name !== config.heartbeat.alarmName) return
 
     const now = new Date()
+    const lookup = lookupTabAtEventTime(getActiveWindowTab())
     await queueHeartbeat(async () => {
-      const activeWindowTab = await getActiveWindowTab()
+      const [activeWindowTab, tabCount] = await lookup
       if (!activeWindowTab) return
-      const tabs = await getTabs()
-      console.debug('Sending heartbeat for alarm', activeWindowTab.url)
-      await heartbeat(client, activeWindowTab, tabs.length, now)
+      console.debug('Sending heartbeat for alarm')
+      await heartbeat(client, activeWindowTab, tabCount, now)
     })
   }
 
@@ -183,13 +292,74 @@ export const tabActivatedListener =
   (client: AWClient) =>
   async (activeInfo: browser.Tabs.OnActivatedActiveInfoType) => {
     const now = new Date()
+    // Activation sends a fresh heartbeat with the tab's current title, so the
+    // next title-only change starts a new window instead of inheriting one
+    // opened while the tab was in the background.
+    startTitleContext(activeInfo.tabId, now)
+    const lookup = lookupTabAtEventTime(getTab(activeInfo.tabId))
     await queueHeartbeat(async () => {
-      const tab = await getTab(activeInfo.tabId)
-      const tabs = await getTabs()
-      console.debug('Sending heartbeat for tab activation', tab.url)
-      await heartbeat(client, tab, tabs.length, now)
+      const [tab, tabCount] = await lookup
+      console.debug('Sending heartbeat for tab activation')
+      await heartbeat(client, tab, tabCount, now)
     })
   }
+
+// A live-updating <title> (price tickers, timers, unread counters) changes every
+// second or two, and each change splits the event. Send at most one title-only
+// update per tab and URL per heartbeat interval; the heartbeat alarm still
+// records the current title (#304). URL and tab group changes are never throttled.
+// Keyed by tab, so a background tab with its own live title cannot reset the
+// active tab's window.
+type TitleThrottleEntry = { url?: string; at: number }
+
+const lastTitleOnlyUpdate = new Map<number, TitleThrottleEntry>()
+
+// Many pages set their title in stages while they load ("YouTube", then the
+// video's name). Titles in the first seconds after a navigation or activation
+// are all sent, so that a visit shorter than the interval keeps its real title.
+// A ticking title costs a few more events per page load, not per hour.
+const TITLE_SETTLE_MS = 5000
+
+const titleContextStart = new Map<number, number>()
+
+function startTitleContext(tabId: number, now: Date) {
+  lastTitleOnlyUpdate.delete(tabId)
+  // Drop expired entries so closed tabs do not accumulate.
+  for (const [id, start] of titleContextStart) {
+    if (now.getTime() - start >= TITLE_SETTLE_MS) titleContextStart.delete(id)
+  }
+  titleContextStart.set(tabId, now.getTime())
+}
+
+function isTitleSettling(tabId: number, now: Date): boolean {
+  const start = titleContextStart.get(tabId)
+  return start !== undefined && now.getTime() - start < TITLE_SETTLE_MS
+}
+
+// Returns the window entry it opened, or undefined when the update is throttled.
+function throttleTitleOnlyUpdate(
+  tabId: number,
+  url: string | undefined,
+  now: Date,
+): TitleThrottleEntry | undefined {
+  const windowMs = config.heartbeat.intervalInSeconds * 1000
+  const last = lastTitleOnlyUpdate.get(tabId)
+  if (
+    last &&
+    last.url === url &&
+    now.getTime() - last.at < windowMs &&
+    !isTitleSettling(tabId, now)
+  ) {
+    return undefined
+  }
+  // Drop expired entries so closed tabs do not accumulate.
+  for (const [id, entry] of lastTitleOnlyUpdate) {
+    if (now.getTime() - entry.at >= windowMs) lastTitleOnlyUpdate.delete(id)
+  }
+  const entry = { url, at: now.getTime() }
+  lastTitleOnlyUpdate.set(tabId, entry)
+  return entry
+}
 
 export const tabUpdatedListener =
   (client: AWClient) =>
@@ -201,19 +371,48 @@ export const tabUpdatedListener =
     if (
       changeInfo.url === undefined &&
       changeInfo.title === undefined &&
+      changeInfo.audible === undefined &&
       changeInfo.groupId === undefined
     ) {
       return
     }
+    if (tab.active === false) return
 
     const now = new Date()
+    // Sound that starts or stops is sent at once, also while a title ticks.
+    const titleOnly =
+      changeInfo.url === undefined &&
+      changeInfo.groupId === undefined &&
+      changeInfo.audible === undefined
+    // The window only starts once a heartbeat is actually sent. A title-only
+    // update dropped for a background tab must not suppress the first change
+    // after the tab becomes active.
+    const throttleEntry = titleOnly
+      ? throttleTitleOnlyUpdate(tabId, tab.url, now)
+      : undefined
+    if (titleOnly && throttleEntry === undefined) return
+    // Navigation (including away and back to the same URL) and group changes
+    // start a new context whose first title update must not inherit the old window.
+    if (changeInfo.url !== undefined || changeInfo.groupId !== undefined) {
+      startTitleContext(tabId, now)
+    }
+
     const tabSnapshot = snapshotTab(tab)
+    // Resolve foreground eligibility at event time, even if a send holds the queue.
+    const activeTabId = getActiveWindowTab().then((activeTab) => activeTab?.id)
+    // A paused event can be dropped without ever awaiting this lookup.
+    activeTabId.catch(() => undefined)
     await queueHeartbeat(async () => {
-      const activeWindowTab = await getActiveWindowTab()
-      if (activeWindowTab?.id !== tabId) return
+      if ((await activeTabId) !== tabId) {
+        // Nothing was sent, so release the window this update opened.
+        if (throttleEntry && lastTitleOnlyUpdate.get(tabId) === throttleEntry) {
+          lastTitleOnlyUpdate.delete(tabId)
+        }
+        return
+      }
 
       const tabs = await getTabs()
-      console.debug('Sending heartbeat for tab update', tabSnapshot.url)
+      console.debug('Sending heartbeat for tab update')
       await heartbeat(client, tabSnapshot, tabs.length, now)
     })
   }

@@ -1,5 +1,6 @@
 import { IEvent } from 'aw-client'
 import browser from 'webextension-polyfill'
+import type { CaptureExclusions } from './capture-exclusions'
 
 function watchKey<T>(key: string, cb: (value: T) => void | Promise<void>) {
   const listener = (
@@ -12,40 +13,58 @@ function watchKey<T>(key: string, cb: (value: T) => void | Promise<void>) {
   return () => browser.storage.local.onChanged.removeListener(listener)
 }
 
-async function waitForKey<T>(key: string, desiredValue: T) {
-  const value = await browser.storage.local.get(key).then((_) => _[key])
-  if (value === desiredValue) return
-  return new Promise<void>((resolve) => {
-    const unsubscribe = watchKey<T>(key, (value) => {
-      if (value !== desiredValue) return
-      resolve()
+// Subscribe before reading: a write whose change event arrives before the
+// read's response would otherwise be missed, and the wait would never end.
+function waitForKey<T>(key: string, desiredValue: T) {
+  return new Promise<void>((resolve, reject) => {
+    const done = () => {
       unsubscribe()
+      resolve()
+    }
+    const unsubscribe = watchKey<T>(key, (value) => {
+      if (value === desiredValue) done()
     })
+    browser.storage.local.get(key).then(
+      (_) => {
+        if (_[key] === desiredValue) done()
+      },
+      (err) => {
+        unsubscribe()
+        reject(err)
+      },
+    )
   })
 }
 
 type SyncStatus = { success?: boolean; date?: string }
 export const getSyncStatus = (): Promise<SyncStatus> =>
   browser.storage.local
-    .get(['lastSyncSuccess', 'lastSync'])
-    .then(({ lastSyncSuccess, lastSync }) => ({
+    .get(['lastSyncSuccess', 'lastSuccessfulSync'])
+    .then(({ lastSyncSuccess, lastSuccessfulSync }) => ({
       success:
         lastSyncSuccess === undefined
           ? lastSyncSuccess
           : Boolean(lastSyncSuccess),
-      date: lastSync === undefined ? lastSync : String(lastSync),
+      date:
+        lastSuccessfulSync === undefined
+          ? lastSuccessfulSync
+          : String(lastSuccessfulSync),
     }))
+// Use a new key: legacy `lastSync` includes failed attempts and cannot reliably
+// tell us when data last reached the server. After upgrading, the date stays
+// unknown until a successful send; subsequent failures leave that date alone.
 export const setSyncStatus = (lastSyncSuccess: boolean) =>
-  browser.storage.local.set({
-    lastSyncSuccess,
-    lastSync: new Date().toISOString(),
-  })
+  browser.storage.local.set(
+    lastSyncSuccess
+      ? { lastSyncSuccess, lastSuccessfulSync: new Date().toISOString() }
+      : { lastSyncSuccess },
+  )
 export const watchSyncSuccess = (
   cb: (success: boolean | undefined) => void | Promise<void>,
 ) => watchKey('lastSyncSuccess', cb)
 export const watchSyncDate = (
   cb: (date: string | undefined) => void | Promise<void>,
-) => watchKey('lastSync', cb)
+) => watchKey('lastSuccessfulSync', cb)
 
 type ConsentStatus = { consent?: boolean; required?: boolean }
 export const getConsentStatus = async (): Promise<ConsentStatus> =>
@@ -84,12 +103,32 @@ export const getBaseUrl = (): Promise<BaseUrl | undefined> =>
 export const setBaseUrl = (baseUrl: BaseUrl) =>
   browser.storage.local.set({ baseUrl })
 
+export const getCaptureExclusions = async (): Promise<CaptureExclusions> => {
+  const stored = await browser.storage.local.get('captureExclusions')
+  const captureExclusions = stored.captureExclusions as
+    | Partial<CaptureExclusions>
+    | undefined
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter(
+          (item): item is string =>
+            typeof item === 'string' && item.trim() !== '',
+        )
+      : []
+  return {
+    hostnames: strings(captureExclusions?.hostnames),
+    urlPrefixes: strings(captureExclusions?.urlPrefixes),
+  }
+}
+export const setCaptureExclusions = (captureExclusions: CaptureExclusions) =>
+  browser.storage.local.set({ captureExclusions })
+
 type HeartbeatData = IEvent['data']
-export const getHeartbeatData = (): Promise<HeartbeatData | undefined> =>
+export const getHeartbeatData = (): Promise<HeartbeatData | null | undefined> =>
   browser.storage.local
     .get('heartbeatData')
-    .then((_) => _.heartbeatData as HeartbeatData | undefined)
-export const setHeartbeatData = (heartbeatData: HeartbeatData) =>
+    .then((_) => _.heartbeatData as HeartbeatData | null | undefined)
+export const setHeartbeatData = (heartbeatData: HeartbeatData | null) =>
   browser.storage.local.set({ heartbeatData })
 
 type BrowserName = string
@@ -99,7 +138,7 @@ export const getBrowserName = (): Promise<BrowserName | undefined> =>
     .get('browserName')
     .then((data: StorageData) => data.browserName as string | undefined)
 export const setBrowserName = (browserName: BrowserName) =>
-  browser.storage.local.set({ browserName })
+  setBucketName({ browserName })
 
 // Whether the stored browser name was explicitly chosen in the settings page.
 // Missing (legacy installs) means the name came from auto-detection, which
@@ -117,8 +156,15 @@ export const getHostname = (): Promise<Hostname | undefined> =>
   browser.storage.local
     .get('hostname')
     .then((data: StorageData) => data.hostname as string | undefined)
-export const setHostname = (hostname: Hostname) =>
-  browser.storage.local.set({ hostname })
+export const setHostname = (hostname: Hostname) => setBucketName({ hostname })
+
+type ServerPort = number
+export const getServerPort = (): Promise<ServerPort | undefined> =>
+  browser.storage.local
+    .get('serverPort')
+    .then((data: StorageData) => data.serverPort as number | undefined)
+export const setServerPort = (serverPort: ServerPort) =>
+  browser.storage.local.set({ serverPort })
 
 type ApiKey = string
 export const getApiKey = (): Promise<ApiKey | undefined> =>
@@ -139,3 +185,95 @@ export const setProfileName = (profileName: ProfileName) => {
   if (trimmed === '') return browser.storage.local.remove('profileName')
   return browser.storage.local.set({ profileName: trimmed })
 }
+
+export const getStripUrlPath = (): Promise<boolean> =>
+  browser.storage.local
+    .get('stripUrlPath')
+    .then((data: StorageData) => data.stripUrlPath === true)
+export const setStripUrlPath = (stripUrlPath: boolean) =>
+  browser.storage.local.set({ stripUrlPath })
+
+// When another browser profile was seen writing to the same bucket.
+type SharedBucket = { seen: string[]; notified: boolean }
+const SHARED_BUCKET_WINDOW = 10 * 60 * 1000
+const recentSightings = (state: SharedBucket | undefined, now: Date) =>
+  (state?.seen ?? []).filter(
+    (seen) => now.getTime() - new Date(seen).getTime() < SHARED_BUCKET_WINDOW,
+  )
+
+// One sighting can be a profile that is just closing, so wait for the third.
+export const isSharedBucketActive = (
+  state: SharedBucket | undefined,
+  now: Date,
+) => recentSightings(state, now).length >= 3
+
+export const getSharedBucket = (): Promise<SharedBucket | undefined> =>
+  browser.storage.local
+    .get('sharedBucket')
+    .then((data: StorageData) => data.sharedBucket as SharedBucket | undefined)
+export const addSharedBucketSighting = async (
+  now: Date,
+): Promise<{ firstWarning: boolean }> => {
+  const before = await getSharedBucket()
+  const seen = [...recentSightings(before, now), now.toISOString()].slice(-3)
+  // Warn once per install; the popup keeps showing it while it lasts.
+  const firstWarning = seen.length >= 3 && !before?.notified
+  const notified = Boolean(before?.notified) || firstWarning
+  await browser.storage.local.set({ sharedBucket: { seen, notified } })
+  return { firstWarning }
+}
+
+// Browser and hostname name the bucket. Under a new name, what was seen in the
+// old bucket says nothing any more.
+async function setBucketName(
+  change: { browserName: BrowserName } | { hostname: Hostname },
+) {
+  const [key, value] = Object.entries(change)[0]
+  const before = await browser.storage.local.get([key, 'sharedBucket'])
+  const sharedBucket = before.sharedBucket as SharedBucket | undefined
+  await browser.storage.local.set(
+    sharedBucket && before[key] !== value
+      ? { ...change, sharedBucket: { ...sharedBucket, seen: [] } }
+      : change,
+  )
+}
+
+type UrlInTitle = boolean
+export const getUrlInTitle = (): Promise<UrlInTitle> =>
+  browser.storage.local.get('urlInTitle').then((_) => Boolean(_.urlInTitle))
+export const setUrlInTitle = (urlInTitle: UrlInTitle) =>
+  browser.storage.local.set({ urlInTitle })
+export const watchUrlInTitle = (
+  cb: (urlInTitle: UrlInTitle | undefined) => void | Promise<void>,
+) => watchKey('urlInTitle', cb)
+
+// Show only the domain instead of the full URL. Key shared with the content
+// script as DOMAIN_ONLY_KEY.
+export const getUrlInTitleDomainOnly = (): Promise<boolean> =>
+  browser.storage.local
+    .get('urlInTitleDomainOnly')
+    .then((_) => Boolean(_.urlInTitleDomainOnly))
+export const setUrlInTitleDomainOnly = (urlInTitleDomainOnly: boolean) =>
+  browser.storage.local.set({ urlInTitleDomainOnly })
+export const watchUrlInTitleDomainOnly = (
+  cb: (domainOnly: boolean | undefined) => void | Promise<void>,
+) => watchKey('urlInTitleDomainOnly', cb)
+
+// Whether titles in open Chromium tabs may still carry the URL, so we know to
+// clean them up after the setting is turned off.
+export const getUrlInTitleApplied = (): Promise<boolean> =>
+  browser.storage.local
+    .get('urlInTitleApplied')
+    .then((_) => Boolean(_.urlInTitleApplied))
+export const setUrlInTitleApplied = (urlInTitleApplied: boolean) =>
+  browser.storage.local.set({ urlInTitleApplied })
+
+// Persist ownership across extension reloads so disabling can clean up only
+// Firefox prefixes that this extension actually wrote.
+export const getFirefoxTitlePrefaces = (): Promise<Record<string, string>> =>
+  browser.storage.local
+    .get('firefoxTitlePrefaces')
+    .then((_) => (_.firefoxTitlePrefaces as Record<string, string>) ?? {})
+export const setFirefoxTitlePrefaces = (
+  firefoxTitlePrefaces: Record<string, string>,
+) => browser.storage.local.set({ firefoxTitlePrefaces })

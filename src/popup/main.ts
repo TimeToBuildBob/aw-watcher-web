@@ -2,6 +2,7 @@ import browser from 'webextension-polyfill'
 import config from '../config'
 import { AWClient, FetchError } from 'aw-client'
 import { getBucketId } from '../background/client'
+import { getBrowser } from '../background/helpers'
 import { buildDomainTimeQuery, formatDuration } from './domain-time'
 import {
   getBaseUrl,
@@ -14,9 +15,12 @@ import {
   getBrowserName,
   getHostname,
   getProfileName,
+  getSharedBucket,
+  isSharedBucketActive,
   getApiKey,
   getShowDomainTime,
 } from '../storage'
+import { openSettingsPage } from './settings'
 
 function setConnected(connected: boolean | undefined) {
   const connectedColor = connected ? '#00AA00' : '#FF0000'
@@ -32,6 +36,14 @@ function setSyncDate(date: string | undefined) {
   const statusLastSync = document.getElementById('status-last-sync')
   if (!statusLastSync) throw Error('Status last sync is not defined')
   statusLastSync.innerHTML = lastSyncString
+}
+
+async function renderSharedBucketWarning(enabled: boolean) {
+  const warning = document.getElementById('shared-bucket-warning')
+  if (!warning) throw Error('Shared bucket warning is not defined')
+  warning.hidden = !(
+    enabled && isSharedBucketActive(await getSharedBucket(), new Date())
+  )
 }
 
 async function renderStatus() {
@@ -69,6 +81,8 @@ async function renderStatus() {
   // Last sync
   setSyncDate(syncStatus.date)
   watchSyncDate(setSyncDate)
+
+  await renderSharedBucketWarning(enabled)
 
   // Testing
   if (config.isDevelopment) {
@@ -111,13 +125,16 @@ async function renderDomainTime() {
       active: true,
       currentWindow: true,
     })
-    const request = buildDomainTimeQuery(await getBucketId(), tab?.url)
+    const request = buildDomainTimeQuery(await getBucketId(), tab?.url, {
+      browser: await getBrowser(),
+      hostname: await getHostname(),
+    })
     if (!request) return
 
     line.hidden = false
     line.textContent = `Today on ${request.hostname}: loading…`
     line.title =
-      'Recorded time in this browser bucket across profiles, without AFK filtering. Updated when the popup opens.'
+      'Time this browser was in front with this site open, while you were not away, as the web UI counts it. Updated when the popup opens.'
     const client = new AWClient('aw-popup', {
       testing: config.isDevelopment,
       baseURL: await getBaseUrl(),
@@ -150,6 +167,7 @@ function domListeners() {
   enabledCheckbox.addEventListener('change', async () => {
     const enabled = enabledCheckbox.checked
     setEnabled(enabled)
+    renderSharedBucketWarning(enabled)
   })
 
   const consentButton = document.getElementById('status-consent-btn')!
@@ -163,8 +181,13 @@ function domListeners() {
   const settingsButton = document.getElementById('settings-btn')
   if (!(settingsButton instanceof HTMLAnchorElement))
     throw Error('Settings button is not a link')
-  settingsButton.addEventListener('click', () => {
-    browser.runtime.openOptionsPage()
+  settingsButton.addEventListener('click', (event) => {
+    event.preventDefault()
+    openSettingsPage({
+      openOptionsPage: browser.runtime.openOptionsPage,
+      getURL: (path) => browser.runtime.getURL(path),
+      createTab: (properties) => browser.tabs.create(properties),
+    }).catch((error) => console.error('Failed to open settings page:', error))
   })
 }
 
