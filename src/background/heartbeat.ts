@@ -123,7 +123,8 @@ async function heartbeat(
     )
     await sendHeartbeat(
       client,
-      await getBucketId(),
+      // The previous data's own profile: the name may have changed since.
+      await getBucketId(previousData.profile as string | undefined),
       new Date(now.getTime() - 1),
       previousData,
       config.heartbeat.intervalInSeconds + 20,
@@ -133,7 +134,7 @@ async function heartbeat(
   console.debug(`Sending heartbeat: ${formatHeartbeatLogData(data)}`)
   await sendHeartbeat(
     client,
-    await getBucketId(),
+    await getBucketId(profile),
     now,
     data,
     config.heartbeat.intervalInSeconds + 20,
