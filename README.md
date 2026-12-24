@@ -22,6 +22,27 @@ context only: they do not automatically create categories or task reports.
 **Learn more:** [Watchers][docs-watchers] • [Architecture][docs-architecture] •
 [Buckets and events][docs-buckets-and-events]
 
+## Time on the current site
+
+Enable **Show time on the current site today in the popup** in the extension's
+settings to see recorded time for the active tab's exact hostname since local
+midnight. The option is off by default. It makes one server query when the popup
+opens, not a background polling loop.
+
+The total is what the web UI counts for this browser: the time its window was in
+front with the site open while you were not away, so it needs the window and AFK
+watchers on the same computer. It uses this browser's bucket across profiles,
+includes all ports on the hostname, and keeps subdomains separate. Internal
+pages and non-HTTP(S) URLs do not show a total. If the server or a bucket is
+unavailable, the popup shows an unavailable message rather than a misleading
+zero.
+
+The option is not offered in Firefox: recent aw-server releases restrict the
+built-in `moz-extension://*` allowance to watcher writes and server info, so the
+popup could not query.
+
+Developer checks: `make test-fast` and `make typecheck`.
+
 ## Installation
 
 ### Official Releases
