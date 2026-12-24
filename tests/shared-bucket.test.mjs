@@ -32,6 +32,7 @@ export default {
       return out
     },
     async set(obj) { Object.assign(store, obj) },
+    async remove(key) { delete store[key] },
   } },
   tabs: { async query() { return [page] } },
   notifications: { create: (n) => notifications.push(n) },
@@ -91,11 +92,17 @@ async function profile(name) {
 }
 
 function fakeServer(t) {
-    const server = { events: [], down: false }
+    const buckets = {}
+    const server = {
+        down: false,
+        get events() {
+            return Object.values(buckets).flat()
+        },
+    }
     t.mock.method(globalThis, 'fetch', async (url, { body }) => {
         if (server.down) return new Response('', { status: 503 })
-        const { events } = server
         const { pathname, searchParams } = new URL(url)
+        const events = (buckets[pathname] ??= [])
         assert.match(pathname, /^\/api\/0\/buckets\/[^/]+\/heartbeat$/)
         const pulsetime = Number(searchParams.get('pulsetime'))
         const { data, timestamp } = JSON.parse(body)
@@ -160,6 +167,25 @@ test('two profiles in one bucket are both warned, once', async (t) => {
         assert.equal(await p.warns(), true)
         assert.equal(p.stub.notifications.length, 1)
     }
+})
+
+test('giving each profile a name ends the warning at once', async (t) => {
+    const { profiles, minute } = await open(t, [
+        'https://a.test/',
+        'https://b.test/',
+    ])
+    for (let i = 0; i < 5; i++) await minute()
+    const [a, b] = profiles
+    // Saving the settings without a name changes nothing.
+    await a.storage.setProfileName(' ')
+    assert.equal(await a.warns(), true)
+    assert.equal('profileName' in a.stub.store, false)
+
+    await a.storage.setProfileName('Work')
+    await b.storage.setProfileName('Home')
+    for (const p of profiles) assert.equal(await p.warns(), false)
+    for (let i = 0; i < 10; i++) await minute()
+    for (const p of profiles) assert.equal(await p.warns(), false)
 })
 
 test('the warning goes away once the other profile stops', async (t) => {

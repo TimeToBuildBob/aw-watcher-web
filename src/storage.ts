@@ -165,11 +165,11 @@ export const getProfileName = (): Promise<ProfileName | undefined> =>
   browser.storage.local
     .get('profileName')
     .then((data: StorageData) => data.profileName as string | undefined)
-export const setProfileName = (profileName: ProfileName) => {
+export const setProfileName = async (profileName: ProfileName) => {
   const trimmed = profileName.trim()
+  await setBucketName({ profileName: trimmed })
   // An empty name means "default profile": drop the key so heartbeats stay unchanged
-  if (trimmed === '') return browser.storage.local.remove('profileName')
-  return browser.storage.local.set({ profileName: trimmed })
+  if (trimmed === '') await browser.storage.local.remove('profileName')
 }
 
 export const getStripUrlPath = (): Promise<boolean> =>
@@ -209,16 +209,19 @@ export const addSharedBucketSighting = async (
   return { firstWarning }
 }
 
-// Browser and hostname name the bucket. Under a new name, what was seen in the
-// old bucket says nothing any more.
+// Browser, hostname and profile name make the bucket's name. Under a new name,
+// what was seen in the old bucket says nothing any more.
 async function setBucketName(
-  change: { browserName: BrowserName } | { hostname: Hostname },
+  change:
+    | { browserName: BrowserName }
+    | { hostname: Hostname }
+    | { profileName: ProfileName },
 ) {
   const [key, value] = Object.entries(change)[0]
   const before = await browser.storage.local.get([key, 'sharedBucket'])
   const sharedBucket = before.sharedBucket as SharedBucket | undefined
   await browser.storage.local.set(
-    sharedBucket && before[key] !== value
+    sharedBucket && (before[key] ?? '') !== value
       ? { ...change, sharedBucket: { ...sharedBucket, seen: [] } }
       : change,
   )

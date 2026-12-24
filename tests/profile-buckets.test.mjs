@@ -46,6 +46,7 @@ function setup(initialState) {
         setHeartbeatData: async (data) => {
             state.heartbeatData = data
         },
+        getStripUrlPath: async () => false,
         getHostname: async () => state.hostname,
         getSyncStatus: async () => ({ success: true }),
         setSyncStatus: async () => {},
@@ -67,6 +68,7 @@ function setup(initialState) {
         'aw-client': { AWClient: class {} },
         'p-retry': (fn) => fn(),
         './helpers': helpers,
+        './serverUrl': { serverBaseUrl: () => undefined },
         '../storage': storage,
     })
     const heartbeat = loadSource('background/heartbeat.ts', {
