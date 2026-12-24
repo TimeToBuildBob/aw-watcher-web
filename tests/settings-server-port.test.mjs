@@ -92,6 +92,7 @@ async function savePort(storedPort, input, isDevelopment) {
                 detectBrowser: () => 'firefox',
                 getBrowser: async () => 'firefox',
             },
+            '../capture-exclusions': loadSource('capture-exclusions.ts', {}),
             '../config': { isDevelopment },
         },
         { document },

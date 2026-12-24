@@ -59,6 +59,7 @@ async function profile(name) {
         'background/heartbeat',
         'background/helpers',
         'background/serverUrl',
+        'capture-exclusions',
     ]) {
         const up = file.includes('/') ? '../' : './'
         const { outputText } = ts.transpileModule(

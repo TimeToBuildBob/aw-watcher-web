@@ -143,6 +143,7 @@ async function openAndSaveSettings(
             '../storage': storage,
             '../background/helpers': helpers,
             '../background/serverUrl': load('background/serverUrl.ts', {}),
+            '../capture-exclusions': load('capture-exclusions.ts', {}),
             '../config': { default: { isDevelopment: false } },
         },
         { document, window, navigator },
