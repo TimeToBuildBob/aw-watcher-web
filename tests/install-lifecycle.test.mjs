@@ -65,6 +65,9 @@ async function install({ reason, enabled, consent, requireConsent, managed }) {
                     if ('enabled' in data) enabledWrites.push(data.enabled)
                     Object.assign(state, data)
                 },
+                async remove(keys) {
+                    for (const key of [keys].flat()) delete state[key]
+                },
                 onChanged: noopEvent,
             },
         },
