@@ -101,18 +101,18 @@ console.debug('Creating alarms and tab listeners')
 browser.alarms.create(config.heartbeat.alarmName, {
   periodInMinutes: Math.floor(config.heartbeat.intervalInSeconds / 60),
 })
-browser.alarms.onAlarm.addListener(async (alarm) => {
-  await ensureClientReady()
-  return heartbeatAlarmListener(client)(alarm)
-})
-browser.tabs.onActivated.addListener(async (activeInfo) => {
-  await ensureClientReady()
-  return tabActivatedListener(client)(activeInfo)
-})
-browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  await ensureClientReady()
-  return tabUpdatedListener(client)(tabId, changeInfo, tab)
-})
+// The listeners themselves wait for the server, after they have noted what the
+// event was about: waiting here would let a page seen while paused be sent once
+// tracking resumes.
+browser.alarms.onAlarm.addListener(
+  heartbeatAlarmListener(client, ensureClientReady),
+)
+browser.tabs.onActivated.addListener(
+  tabActivatedListener(client, ensureClientReady),
+)
+browser.tabs.onUpdated.addListener(
+  tabUpdatedListener(client, ensureClientReady),
+)
 
 console.debug('Setting base url')
 clientReady
